@@ -2237,12 +2237,46 @@ public class MlmCheck
                 iRebuild > 0 && iScene > 0 && iRebuild > iScene, true);
 
         // ---- the blank says which blank it is ----------------------------
-        eq("/widgets names Scene & Tiles when that is why there is no reading",
-                src.contains("SCENE & TILES IS OFF"), true);
-        eq("and tells 'not yet' from 'not ever' by reading the toggle",
-                src.contains("sceneOn = config.sceneTrackingEnabled()"), true);
         eq("the empty-list message no longer blames the operator on its own",
                 src.contains("the built-ins are switched off AND nothing is"), true);
+
+        // ---- 2.139: the widget geometry is OUT of the scene build ---------
+        //
+        // These two assertions replace the 2.137 pair that required /widgets to
+        // name Scene & Tiles as the reason for an empty page, and to read
+        // config.sceneTrackingEnabled() to tell "not yet" from "not ever".
+        //
+        // BOTH ARE NOW WRONG TO REQUIRE, AND THEY FAILED CORRECTLY WHEN THE
+        // DEPENDENCY WAS REMOVED. 2.137 documented a real problem well; the
+        // actual fix was to delete the dependency, after which "the scene is
+        // off" is no longer a reason for the page to be empty. Still offering
+        // it would send the reader to turn on a setting that changes nothing
+        // here, which is the same class of fault 2.137 was fixing.
+        int iWidgetFn = src.indexOf("private void updateWidgetState()");
+        eq("there is a widget state builder of its own", iWidgetFn > 0, true);
+        eq("onGameTick calls it, so it runs whether or not the scene build did",
+                src.indexOf("try { updateWidgetState(); } catch (Throwable ignored) { }", iTickFn) > iTickFn, true);
+        // AFTER rebuildEntitySets, or esWidgets is this tick's list for the
+        // scene path and last tick's for the widget path — two readers of one
+        // string disagreeing by a tick is worse than either being stale.
+        int iWidgetCall = src.indexOf("try { updateWidgetState(); } catch (Throwable ignored) { }", iTickFn);
+        eq("and calls it AFTER rebuildEntitySets, so the merged list is this tick's",
+                iWidgetCall > 0 && iRebuild > 0 && iWidgetCall > iRebuild, true);
+        // The scene build must NOT also append them, or every wg_ line on
+        // /state is duplicated.
+        eq("buildSceneBlock no longer appends the widgets itself",
+                src.contains("if (online && wantWidgets) appendWidgets("), false);
+        // sceneStateBlock is replaced wholesale by SCENE_DISABLED_BLOCK, which
+        // is exactly how the widget fields used to vanish — so the widget block
+        // has to be concatenated outside it.
+        eq("the widget block is published separately from the scene block",
+                src.contains("sceneStateBlock + widgetStateBlock"), true);
+        // And the page must not go on naming a toggle that is no longer
+        // involved.
+        eq("/widgets no longer blames Scene & Tiles for an empty page",
+                src.contains("SCENE & TILES IS OFF"), false);
+        eq("and no longer reads the scene toggle to explain itself",
+                src.contains("sceneOn = config.sceneTrackingEnabled()"), false);
 
         System.out.println(fails == 0 ? "MlmCheck: PASS" : ("MlmCheck: " + fails + " FAILURE(S)"));
         if (fails != 0) System.exit(1);

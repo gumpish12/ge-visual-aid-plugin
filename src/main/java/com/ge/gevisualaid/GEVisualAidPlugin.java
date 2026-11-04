@@ -1859,7 +1859,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.138";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.139";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -2260,6 +2260,9 @@ public class GEVisualAidPlugin extends Plugin
     // HTTP handler behind it) never touch Perspective or the scene, neither
     // of which is safe off the client thread.
     private volatile String sceneStateBlock = "";
+    // 2.139: published separately from the scene block, so the scene gate
+    // cannot take the widget geometry down with it. See updateWidgetState.
+    private volatile String widgetStateBlock = "";
     private volatile long   sceneStateMs    = 0;
 
     // Parsed form of config.waypointList(), rebuilt only when the raw config
@@ -3700,6 +3703,34 @@ public class GEVisualAidPlugin extends Plugin
         // took effect; 2.70 made the assignment unconditional for the same
         // reason. Guard only things whose staleness is harmless.
         try { rebuildEntitySets(); } catch (Throwable ignored) { }
+
+        // 2.139: AND NOW THE WIDGET GEOMETRY, OUT OF THE SCENE BUILD ALTOGETHER.
+        //
+        // 2.137 fixed the LIST (esWidgets stayed "" with Scene & Tiles off, so
+        // /widgets told a machine with 2029 characters of ids configured that
+        // its list was empty) and it made the remaining blank say why. It did
+        // not fix the blank itself: appendWidgets was still called only from
+        // inside buildSceneBlock, which returns early on the scene gate. So on
+        // a VM with Scene & Tiles off, no widget rectangle was ever measured,
+        // however many ids were configured and however long anyone waited.
+        //
+        // NOTHING IN appendWidgets READS THE SCENE. It reads getWidget() and
+        // getBounds() plus the canvas origin and DPI transform — client-thread
+        // work, not scene work. The coupling was incidental: it sat in that
+        // function because that was the one place already running on the client
+        // thread with the canvas maths to hand. Same shape as 2.108's spellbook
+        // and slayer fields, hoisted above the same gate for the same reason:
+        // gating something on a toggle that has nothing to do with it makes it
+        // vanish for a reason nobody can find.
+        //
+        // AFTER rebuildEntitySets, not before, so esWidgets is this tick's list
+        // and not last tick's — and after updateSceneState, because 2.138
+        // established that nothing belongs between stampGameTick() and the
+        // scene build but the stamp itself.
+        //
+        // Self-guarded. A throw in the widget path must not stop the Copilot
+        // work below it, which is the half that makes money.
+        try { updateWidgetState(); } catch (Throwable ignored) { }
 
         if (suggestionManager == null)
         {
@@ -5253,10 +5284,65 @@ public class GEVisualAidPlugin extends Plugin
     // Read by the file/HTTP writers on any thread. scene_age_ms is stamped at
     // emit time rather than at compute time, so a consumer can see instantly
     // whether the geometry below is live or a cached leftover.
+    //
+    // 2.139: the widget block is concatenated here rather than living inside
+    // sceneStateBlock, because sceneStateBlock is REPLACED WHOLESALE by
+    // SCENE_DISABLED_BLOCK when the scene gate is off — which is precisely how
+    // the widget fields used to disappear with it.
     private String buildSceneState()
     {
         long age = sceneStateMs == 0 ? -1 : (System.currentTimeMillis() - sceneStateMs);
-        return "scene_age_ms=" + age + "\n" + sceneStateBlock;
+        return "scene_age_ms=" + age + "\n" + sceneStateBlock + widgetStateBlock;
+    }
+
+    // 2.139: the canvas origin and DPI transform. Factored out of
+    // buildSceneBlock so the widget path can have it without the scene build:
+    // it is three client calls and no scene read at all.
+    private static final class CanvasXform
+    {
+        boolean ok = false;
+        int     ox = 0, oy = 0;
+        double  dsx = 1.0, dsy = 1.0;
+    }
+    private CanvasXform readCanvasXform()
+    {
+        CanvasXform c = new CanvasXform();
+        try
+        {
+            java.awt.Canvas canvas = client.getCanvas();
+            if (canvas != null)
+            {
+                java.awt.Point loc = canvas.getLocationOnScreen();
+                c.ox = loc.x;
+                c.oy = loc.y;
+                java.awt.GraphicsConfiguration gc = canvas.getGraphicsConfiguration();
+                c.dsx = gc != null ? gc.getDefaultTransform().getScaleX() : 1.0;
+                c.dsy = gc != null ? gc.getDefaultTransform().getScaleY() : 1.0;
+                c.ok  = true;
+            }
+        }
+        catch (Throwable ignored) { c.ok = false; }
+        return c;
+    }
+
+    // 2.139: the widget block, built every tick on the client thread and
+    // independent of the scene gate. wg_enabled is emitted here now, so it
+    // appears whether or not the scene build ran — a reader that could not see
+    // wg_enabled could not tell "widgets are off" from "the scene is off".
+    private void updateWidgetState()
+    {
+        boolean wantWidgets = false;
+        try { wantWidgets = config.widgetsEnabled(); } catch (Throwable ignored) { }
+        boolean online = client.getGameState() == GameState.LOGGED_IN;
+
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("wg_enabled=").append(wantWidgets).append("\n");
+        if (online && wantWidgets)
+        {
+            CanvasXform c = readCanvasXform();
+            appendWidgets(sb, c.ok, c.ox, c.oy, c.dsx, c.dsy);
+        }
+        widgetStateBlock = sb.toString();
     }
 
     private String buildSceneBlock(boolean online)
@@ -5677,13 +5763,15 @@ public class GEVisualAidPlugin extends Plugin
                     canvasOk, ox, oy, dsx, dsy, vpRect);
 
         // ---- Vitals and widgets (V2.43) -------------------------------------
-        boolean wantVitals = false, wantWidgets = false;
+        boolean wantVitals = false;
         try { wantVitals  = config.vitalsEnabled();  } catch (Throwable ignored) { }
-        try { wantWidgets = config.widgetsEnabled(); } catch (Throwable ignored) { }
         sb.append("vit_enabled=").append(wantVitals).append("\n");
-        sb.append("wg_enabled=").append(wantWidgets).append("\n");
         if (online && wantVitals)  appendVitals(sb);
-        if (online && wantWidgets) appendWidgets(sb, canvasOk, ox, oy, dsx, dsy);
+        // 2.139: the widgets are NOT appended here any more. They moved to
+        // updateWidgetState(), called from onGameTick outside this gate, because
+        // nothing in appendWidgets reads the scene and being in here made the
+        // whole widget feed vanish whenever Scene & Tiles was off. Emitting
+        // them in both places would duplicate every wg_ line on /state.
 
         // ---- Sailing (V2.49) ------------------------------------------------
         boolean wantSail = false;
@@ -11738,10 +11826,12 @@ public class GEVisualAidPlugin extends Plugin
             // set was supplying every id in use.
             String spec = esWidgets;
             boolean online = client.getGameState() == GameState.LOGGED_IN;
-            // 2.137: needed to tell "no reading yet" from "no reading EVER",
-            // which read identically and need opposite repairs.
-            boolean sceneOn = false;
-            try { sceneOn = config.sceneTrackingEnabled(); } catch (Throwable ignored) { }
+            // 2.139: sceneOn is NOT read here any more. 2.137 needed it to tell
+            // "no reading yet" from "no reading EVER" — a distinction that only
+            // existed because the widget measurement lived inside the scene
+            // build. It does not any more, so there is no longer a case where no
+            // reading will ever arrive, and asking the scene toggle about it
+            // would only produce advice that changes nothing.
 
             if (!on)
             {
@@ -11794,34 +11884,29 @@ public class GEVisualAidPlugin extends Plugin
                 {
                     reply.append(block);
                 }
-                else if (!sceneOn)
+                else
                 {
-                    // 2.137: THE BLANK HAS TO SAY WHY. This branch said "give it
-                    // a game tick and reload" about a reading that was never
-                    // going to arrive: appendWidgets runs INSIDE the scene build,
-                    // so with Scene & Tiles off no widget geometry is ever
-                    // measured, however many ids are configured and however long
-                    // anyone waits. "Not yet" and "not ever" read identically and
-                    // need opposite repairs - the same trap as 2.84's not_found.
+                    // 2.139: THE SCENE BRANCH IS GONE BECAUSE THE DEPENDENCY IS.
+                    // 2.137 wrote an honest explanation of a real problem - with
+                    // Scene & Tiles off, appendWidgets ran inside the scene build
+                    // and no reading was ever taken - and the right fix was to
+                    // remove the dependency rather than to document it better.
+                    // Widgets are measured in updateWidgetState() now, outside
+                    // that gate, so "the scene is off" is no longer a reason for
+                    // this page to be empty and must not be offered as one: it
+                    // would send the reader to turn on a setting that changes
+                    // nothing here.
                     reply.append("Logged in, ").append(wgNames.size())
-                         .append(" id(s) configured - but SCENE & TILES IS OFF.\n\n")
-                         .append("The widget rectangles are measured inside the scene build,\n")
-                         .append("so with that switched off no reading is ever taken and\n")
-                         .append("waiting will not help. Turn it on with:\n")
-                         .append("  /config?sceneTrackingEnabled=true\n")
-                         .append("or tick \"Scene tracking\" in the GEVisualAid panel.\n\n")
+                         .append(" id(s) configured, but no widget reading has been\n")
+                         .append("taken yet. Give it a game tick and reload.\n\n")
+                         .append("Since 2.139 the scene toggle is NOT involved - the widget\n")
+                         .append("geometry is measured on its own, from onGameTick. So if this\n")
+                         .append("does not clear within a few seconds, updateWidgetState() is\n")
+                         .append("throwing before it reaches the widgets - check the client log.\n\n")
                          .append("The ids themselves are fine and waiting:\n\n");
                     for (int i = 0; i < wgNames.size(); i++)
                         reply.append("  ").append(wgNames.get(i)).append(" = ")
                              .append(wgSpecs.get(i).describe()).append("\n");
-                }
-                else
-                {
-                    reply.append("Logged in, scene tracking on, ").append(wgNames.size())
-                         .append(" id(s) configured, but no widget reading has been\n")
-                         .append("taken yet. Give it a game tick and reload. If this does not\n")
-                         .append("clear within a few seconds the scene build is throwing before\n")
-                         .append("it reaches the widgets - check the client log.\n");
                 }
             }
         }
