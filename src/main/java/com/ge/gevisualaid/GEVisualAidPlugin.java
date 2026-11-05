@@ -186,6 +186,18 @@ public class GEVisualAidPlugin extends Plugin
     // absent for the whole session. These four make it re-resolvable.
     private Plugin           copilotPlugin                = null;
     private Field            copilotPrefsField            = null;
+    // 2.140: THE PREFS MANAGER IS NOT ON THE PLUGIN IN EVERY BUILD. Read live
+    // from Credit's installed jar on 2026-11-05 with javap:
+    // FlippingCopilotPlugin holds accountStatusManager, suggestionManager,
+    // osrsLoginManager, flipManager, sessionManager, offerManager and the rest
+    // - and NO field of a Preferences type at all. SuggestionPreferencesManager
+    // exists as a class and is held one hop down, by AccountStatusManager.
+    // So every copilot_* preference published blank with prefs_link=
+    // no_field_found, which is the diagnosis working and the link still broken.
+    // When this is set, the manager is at copilotPrefsField.get(
+    // copilotPrefsOuterField.get(copilotPlugin)) - BOTH re-read every tick,
+    // never cached as objects, per the 2.75 and 2.92 lessons.
+    private Field            copilotPrefsOuterField       = null;
     private String           copilotPrefsRoute            = "not_linked";
     private int              copilotPrefsRetryTicks       = 0;
     private boolean          copilotPrefsWarned           = false;
@@ -1859,7 +1871,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.139";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.140";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -2955,6 +2967,7 @@ public class GEVisualAidPlugin extends Plugin
         suggestionPreferencesManager = null;
         copilotPlugin                = null;
         copilotPrefsField            = null;
+        copilotPrefsOuterField       = null;   // 2.140
         copilotPrefsRoute            = "not_linked";
         copilotPrefsRetryTicks       = 0;
         copilotPrefsWarned           = false;
@@ -11404,7 +11417,8 @@ public class GEVisualAidPlugin extends Plugin
         {
             copilotPlugin = null; suggestionManager = null; accountStatusManager = null;
             suggestionPreferencesManager = null; profitCalculator = null;
-            copilotPrefsField = null; copilotPrefsRoute = "not_linked";
+            copilotPrefsField = null; copilotPrefsOuterField = null; // 2.140
+            copilotPrefsRoute = "not_linked";
             copilotPrefsRetryTicks = 0; copilotPrefsWarned = false;
             log.info("GEVisualAid: dropped the Copilot links ahead of a restart");
         }
@@ -15720,6 +15734,60 @@ public class GEVisualAidPlugin extends Plugin
             cls = cls.getSuperclass();
         }
 
+        // 2.140: ONE HOP DOWN, because in this build it is not on the plugin at
+        // all. javap against the installed jar on 2026-11-05:
+        //
+        //   FlippingCopilotPlugin    - no field of a Preferences type
+        //   AccountStatusManager     - private final SuggestionPreferencesManager
+        //                              suggestionPreferencesManager
+        //
+        // So search the managers the plugin DOES hold for a Preferences-typed
+        // field of their own. ONE hop only, and only through Copilot's own
+        // classes: an unbounded object walk over a live plugin graph is how a
+        // reflective reader starts touching RuneLite internals and client state
+        // it has no business in, and it would also find the same manager by six
+        // different paths depending on iteration order.
+        cls = plugin.getClass();
+        while (cls != null)
+        {
+            for (Field outer : cls.getDeclaredFields())
+            {
+                // Only Copilot's own types, and skip the obvious non-managers.
+                Class<?> ot = outer.getType();
+                if (ot.isPrimitive() || ot.isArray()) continue;
+                String otName = ot.getName();
+                if (!otName.startsWith("com.flippingcopilot.")) continue;
+                try
+                {
+                    outer.setAccessible(true);
+                    Object holder = outer.get(plugin);
+                    if (holder == null) continue;
+                    Class<?> hc = holder.getClass();
+                    while (hc != null)
+                    {
+                        for (Field inner : hc.getDeclaredFields())
+                        {
+                            if (!inner.getType().getSimpleName().toLowerCase().contains("preferences")) continue;
+                            inner.setAccessible(true);
+                            Object v = inner.get(holder);
+                            if (v == null) continue;
+                            copilotPrefsOuterField = outer;
+                            copilotPrefsField      = inner;
+                            copilotPrefsRoute      = "hop:" + outer.getName() + "." + inner.getName();
+                            copilotPrefsWarned     = false;
+                            log.info("GEVisualAid: preferences manager found ONE HOP down:"
+                                    + " {}.{} (type {})", outer.getName(), inner.getName(),
+                                    v.getClass().getSimpleName());
+                            return v;
+                        }
+                        hc = hc.getSuperclass();
+                    }
+                }
+                catch (Exception ignored) { }
+            }
+            cls = cls.getSuperclass();
+        }
+
         // 2.92: this is now retried every ~30s rather than once per session, so
         // the warning is emitted once per dry spell instead of once per retry.
         // The important half is that copilot_prefs_link says so in the FEED \u2014
@@ -15768,7 +15836,28 @@ public class GEVisualAidPlugin extends Plugin
         {
             try
             {
-                Object live = copilotPrefsField.get(copilotPlugin);
+                // 2.140: BOTH links re-read, every tick. The holder is itself a
+                // sub-object of the plugin, so it is exactly the thing 2.75 was
+                // written about: a restarted plugin keeps its Plugin object and
+                // rebuilds what is inside, and caching the holder would leave us
+                // reading a manager nobody uses any more while everything looked
+                // linked. A null holder is the same case as a null field below -
+                // Copilot has torn it down - so keep both Fields and say so.
+                Object owner = copilotPlugin;
+                if (copilotPrefsOuterField != null)
+                {
+                    owner = copilotPrefsOuterField.get(copilotPlugin);
+                    if (owner == null)
+                    {
+                        if (suggestionPreferencesManager != null)
+                            log.info("GEVisualAid: Copilot preferences HOLDER went null on field '{}'",
+                                    copilotPrefsOuterField.getName());
+                        suggestionPreferencesManager = null;
+                        copilotPrefsRoute = "holder_null:" + copilotPrefsOuterField.getName();
+                        return;
+                    }
+                }
+                Object live = copilotPrefsField.get(owner);
                 if (live != null)
                 {
                     if (live != suggestionPreferencesManager)

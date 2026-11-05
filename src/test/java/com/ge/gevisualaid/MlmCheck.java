@@ -579,6 +579,45 @@ public class MlmCheck
                 pfSrc.contains("\"portfolio_ge_value=-1\\n\""), true);
         eq("the split checks itself against the assets total",
                 pfSrc.contains("geValue + holdValue == s[3]"), true);
+        // ================================================================
+        // 2.140: THE PREFS MANAGER IS ONE HOP DOWN IN THIS COPILOT BUILD.
+        //
+        // Read live from the installed jar on 2026-11-05 with javap:
+        // FlippingCopilotPlugin holds accountStatusManager, suggestionManager,
+        // osrsLoginManager, flipManager, sessionManager, offerManager - and NO
+        // field of a Preferences type. SuggestionPreferencesManager is held by
+        // AccountStatusManager. So 2.92 duly reported no_field_found and every
+        // copilot_* preference published blank: the diagnosis working and the
+        // link still broken, which is the state 2.92 was built to make visible
+        // rather than the state it was built to prevent.
+        // ================================================================
+        eq("the prefs search has a one-hop route",
+                pfSrc.contains("copilotPrefsOuterField = outer;"), true);
+        eq("and the route names both halves, so a blank says which link failed",
+                pfSrc.contains("\"hop:\" + outer.getName() + \".\" + inner.getName()"), true);
+        // ONE HOP, AND ONLY THROUGH COPILOT'S OWN CLASSES. An unbounded walk
+        // over a live plugin graph starts touching RuneLite internals this
+        // plugin has no business in, and would find the same manager by
+        // several paths depending on field iteration order.
+        eq("the hop is fenced to com.flippingcopilot classes",
+                pfSrc.contains("otName.startsWith(\"com.flippingcopilot.\")"), true);
+        // BOTH FIELDS RE-READ EVERY TICK. The holder is a sub-object of the
+        // plugin, so caching it is exactly the 2.75 fault: a restarted plugin
+        // keeps its Plugin object and rebuilds what is inside, and we would
+        // read a manager nobody uses while everything looked linked.
+        eq("the holder is resolved from the outer field each tick",
+                pfSrc.contains("owner = copilotPrefsOuterField.get(copilotPlugin);"), true);
+        eq("and the inner read goes through that holder, not the plugin",
+                pfSrc.contains("Object live = copilotPrefsField.get(owner);"), true);
+        // A null holder is a DIFFERENT blank from a null field and needs a
+        // different repair, so it gets its own word. THE BLANK HAS TO SAY WHY.
+        eq("a null holder names itself rather than reading as a null field",
+                pfSrc.contains("holder_null:"), true);
+        // And the outer field must be cleared wherever the inner one is, or a
+        // plugin cycle leaves a stale holder path behind.
+        eq("the outer field is cleared alongside the inner one, everywhere",
+                countOccurrences(pfSrc, "copilotPrefsOuterField") >= 5, true);
+
         // The ROW list is capped for readability; the VALUES must not be, or a
         // 41-item portfolio would disagree with Copilot and the check would
         // blame Copilot for this plugin truncating. Same call as 2.104.
