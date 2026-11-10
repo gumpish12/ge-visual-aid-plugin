@@ -1871,7 +1871,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.140";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.141";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -5155,9 +5155,30 @@ public class GEVisualAidPlugin extends Plugin
             Object  riskLevel     = invoke(suggestionPreferencesManager, "getRiskLevel");
             int     timeframe     = (int)     invoke(suggestionPreferencesManager, "getTimeframe");
             Integer reservedSlots = (Integer) invoke(suggestionPreferencesManager, "getReservedSlots");
-            Integer minProfit     = (Integer) invoke(suggestionPreferencesManager, "getMinPredictedProfit");
+            // 2.141: LONG, NOT INTEGER, AND THIS IS THE THIRD TIME.
+            //
+            // Both of these are PRICES, and prices outgrew 32 bits — the same
+            // widening that took the RuneLite API int -> long in 1.13.0 (2.97)
+            // and killed the GE offer price in 2.100. Read live from the jar
+            // the client actually loads, flipping-copilot of 2026-11-10 07:55
+            // for RuneLite 1.13.6:
+            //
+            //   public synchronized java.lang.Long getMinPredictedProfit();
+            //   public synchronized java.lang.Long getDumpMinPredictedProfit();
+            //
+            // Cast to Integer that throws ClassCastException, and because every
+            // preference is read in ONE try block, one bad cast blanked all TEN
+            // fields and reported copilot_prefs_link=read_error. Observed on
+            // Credit at 19:55 on 2026-11-10 with 2.140 deployed and working as
+            // designed otherwise: the one-hop holder resolve was correct, the
+            // field names were correct, and the cast was not.
+            //
+            // WIDEN, DO NOT CAST. A cast back to Integer cannot be right in
+            // either direction: it throws today, and if it ever did succeed it
+            // would truncate a price in silence.
+            Long    minProfit     = (Long)    invoke(suggestionPreferencesManager, "getMinPredictedProfit");
             boolean dumpMode      = (boolean) invoke(suggestionPreferencesManager, "isReceiveDumpSuggestions");
-            Integer dumpMinProfit = (Integer) invoke(suggestionPreferencesManager, "getDumpMinPredictedProfit");
+            Long    dumpMinProfit = (Long)    invoke(suggestionPreferencesManager, "getDumpMinPredictedProfit");
             boolean f2pOnly       = (boolean) invoke(suggestionPreferencesManager, "isF2pOnlyMode");
             Object  blockedItems  = invoke(suggestionPreferencesManager, "blockedItems");
             String  profile       = (String)  invoke(suggestionPreferencesManager, "getCurrentProfile");
@@ -5188,8 +5209,22 @@ public class GEVisualAidPlugin extends Plugin
         }
         catch (Exception e)
         {
-            log.warn("GEVisualAid: copilot prefs read error: {}", e.getMessage());
-            return "copilot_prefs_link=read_error\n"
+            // 2.141: THE BLANK HAS TO SAY WHY, AND "read_error" DID NOT.
+            //
+            // 2.92 wrote that rule for this very function and then left the
+            // exception branch reporting a bare word. A log.warn is not a
+            // diagnosis: the AHK side cannot read client.log and the AHK side is
+            // the only thing that was ever going to notice. This one cost a jar
+            // inspection to find a ClassCastException that the exception itself
+            // names in full.
+            //
+            // The class name alone, not getMessage(): the message can run to a
+            // paragraph and carry ':' and newlines, and this value sits in a
+            // line-based key=value feed. "read_error:ClassCastException" is
+            // enough to say which KIND of repair it needs.
+            String cause = e.getClass().getSimpleName();
+            log.warn("GEVisualAid: copilot prefs read error: {}: {}", cause, e.getMessage());
+            return "copilot_prefs_link=read_error:" + cause + "\n"
                     + "copilot_sell_only=\n"
                     + "copilot_risk_level=\n"
                     + "copilot_timeframe_minutes=\n"
