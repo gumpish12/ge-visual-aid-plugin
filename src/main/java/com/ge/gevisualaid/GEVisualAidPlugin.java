@@ -1871,7 +1871,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.141";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.142";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -15714,6 +15714,41 @@ public class GEVisualAidPlugin extends Plugin
     // every field in the class hierarchy for one whose TYPE name contains
     // "Preferences". Logs whichever route succeeded so a future rename is
     // visible in client.log rather than silently blanking the copilot_* fields.
+    // 2.142: A NAME THAT CONTAINS "PREFERENCES" IS NOT A PREFERENCES MANAGER.
+    //
+    // The Flipping Copilot build of 2026-12-01 began migrating to a reactive
+    // state architecture and added to FlippingCopilotPlugin:
+    //
+    //   private com.flippingcopilot.rs.AccountSuggestionPreferencesRS accountPreferences;
+    //
+    // whose TYPE NAME contains "Preferences", so pass 2's type scan bound it
+    // and returned — before the one-hop pass that would have found the real
+    // manager, which is still exactly where 2.140 left it
+    // (AccountStatusManager.suggestionPreferencesManager, verified by javap
+    // against the installed jar). The RS object is a ReactiveStateImpl holder
+    // and has no sellOnlyMode, so the FIRST read in buildCopilotPreferencesState
+    // threw NoSuchFieldException and blanked all ten copilot_* fields on every
+    // VM. Observed live on Branch and Credit at 22:47 on 2026-12-01:
+    // copilot_prefs_link=read_error:NoSuchFieldException while both were logged
+    // in and Copilot was plainly working.
+    //
+    // THE SEARCH WAS MATCHING ON A NAME AND NOT CHECKING WHAT IT FOUND. Every
+    // pass now has to prove the candidate actually answers getTimeframe()
+    // before accepting it, so a decoy is skipped and the search carries on
+    // instead of stopping on the first thing that reads like the right object.
+    // This is the no-lookup-table rule in another costume: a type name is a
+    // label, and a label rots. The capability does not.
+    //
+    // Static and package-visible on purpose, the same as portfolioGeShare and
+    // filterNameMatches, so a checker calls the REAL compiled rule.
+    static boolean isPreferencesManager(Object v)
+    {
+        if (v == null) return false;
+        try { v.getClass().getMethod("getTimeframe"); return true; }
+        catch (NoSuchMethodException e) { return false; }
+        catch (Exception e) { return false; }
+    }
+
     private Object findPreferencesManager(Object plugin)
     {
         Class<?> cls = plugin.getClass();
@@ -15726,7 +15761,8 @@ public class GEVisualAidPlugin extends Plugin
                     Field f = cls.getDeclaredField(name);
                     f.setAccessible(true);
                     Object v = f.get(plugin);
-                    if (v != null)
+                    // 2.142: must ANSWER like a manager, not just be named one.
+                    if (isPreferencesManager(v))
                     {
                         // 2.92: remember the Field, not just the value. Re-reading
                         // THIS field every tick is exact and costs one get(); the
@@ -15754,7 +15790,9 @@ public class GEVisualAidPlugin extends Plugin
                 {
                     f.setAccessible(true);
                     Object v = f.get(plugin);
-                    if (v != null)
+                    // 2.142: the decoy this pass used to bind lives here —
+                    // AccountSuggestionPreferencesRS matches on name alone.
+                    if (isPreferencesManager(v))
                     {
                         copilotPrefsField  = f;
                         copilotPrefsRoute  = "typescan:" + f.getName();
@@ -15805,7 +15843,8 @@ public class GEVisualAidPlugin extends Plugin
                             if (!inner.getType().getSimpleName().toLowerCase().contains("preferences")) continue;
                             inner.setAccessible(true);
                             Object v = inner.get(holder);
-                            if (v == null) continue;
+                            // 2.142: same proof required one hop down.
+                            if (!isPreferencesManager(v)) continue;
                             copilotPrefsOuterField = outer;
                             copilotPrefsField      = inner;
                             copilotPrefsRoute      = "hop:" + outer.getName() + "." + inner.getName();

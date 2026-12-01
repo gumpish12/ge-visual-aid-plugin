@@ -1352,6 +1352,35 @@ public class MlmCheck
         eq("and keeps no inline name compare of its own",
                 fSrc.contains("!lower.equals(f.name)"), false);
 
+        // 2.142 - A NAME THAT CONTAINS "PREFERENCES" IS NOT A PREFERENCES
+        // MANAGER.
+        //
+        // Copilot's 2026-12-01 build added AccountSuggestionPreferencesRS to
+        // FlippingCopilotPlugin. Its type name matches "preferences", so the
+        // type scan bound it and stopped, and the first field read threw
+        // NoSuchFieldException - blanking all ten copilot_* fields on every VM
+        // while Copilot was working fine. The real manager was still one hop
+        // down where 2.140 left it.
+        //
+        // The real compiled rule is called here, not a copy of it.
+        Method ipm = c.getDeclaredMethod("isPreferencesManager", Object.class);
+        ipm.setAccessible(true);
+
+        eq("the real manager is accepted (it answers getTimeframe)",
+                ipm.invoke(null, new PrefsManagerLike()), true);
+        eq("the RS decoy is REJECTED despite its name",
+                ipm.invoke(null, new AccountSuggestionPreferencesRSLike()), false);
+        eq("null is not a manager",
+                ipm.invoke(null, new Object[]{ null }), false);
+
+        // AND THE PLUGIN HAS TO ACTUALLY CONSULT IT. A correct rule nobody
+        // calls is the same as no rule - the lesson filterNameMatches above
+        // was proved red on. All three passes must ask.
+        eq("all three prefs-manager passes prove the candidate",
+                fSrc.split("isPreferencesManager\\(v\\)", -1).length - 1, 3);
+        eq("the one-hop pass skips a decoy instead of binding it",
+                fSrc.contains("if (!isPreferencesManager(v)) continue;"), true);
+
         // 2.123 - TIMERS AND BUFFS.
         //
         // Josh asked for the goading, divine, imbued heart, cannon and
@@ -2354,5 +2383,22 @@ public class MlmCheck
         for (int id = 0; id < 60000; id++)
             if (NpcStyleData.styleMask(id) == mask) return id;
         return -1;
+    }
+
+    /**
+     * 2.142 - stand-ins for the two objects the prefs search has to tell
+     * apart. Shaped by what they ANSWER, which is the whole rule: the decoy
+     * is named exactly like the real thing and has no getTimeframe, which is
+     * precisely how it got bound on 2026-12-01.
+     */
+    public static class PrefsManagerLike
+    {
+        public int getTimeframe() { return 480; }
+    }
+
+    public static class AccountSuggestionPreferencesRSLike
+    {
+        public Object get()        { return null; }
+        public boolean hasAccount(){ return true; }
     }
 }
