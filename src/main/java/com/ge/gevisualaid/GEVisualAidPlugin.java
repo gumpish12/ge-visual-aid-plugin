@@ -213,6 +213,22 @@ public class GEVisualAidPlugin extends Plugin
     private long bankValueGp      = 0;
     private long equipmentValueGp = 0;
 
+    // 2.143: HAS A BANK CONTAINER EVER BEEN SEEN THIS SESSION?
+    //
+    // `bankValueGp` starts at 0 and `updateBank` only ever runs when the game
+    // hands us a bank container — i.e. after the bank has been OPENED. So a
+    // published `bank_value_gp=0` has meant two completely different things
+    // with nothing to tell them apart: "the bank is empty" and "nobody has
+    // opened the bank since this client started, so I have no idea".
+    //
+    // That zero is a term in `total_wealth_gp`, which the tracker samples every
+    // five minutes into `wealth_snapshots` and which the capital-usage floor is
+    // computed against. An unopened bank therefore UNDERSTATES wealth silently
+    // and for as long as the client runs. This is the ambiguous zero this repo
+    // keeps being bitten by, sitting in the one number used to decide how much
+    // money to put on an account.
+    private boolean bankSeen = false;
+
     private long lastInputMs   = System.currentTimeMillis();
     private long lastMouseTicks = 0;
     private long lastKeyTicks   = 0;
@@ -1871,7 +1887,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.142";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.143";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -3187,6 +3203,9 @@ public class GEVisualAidPlugin extends Plugin
             totalValue += (long) itemManager.getItemPrice(item.getId()) * item.getQuantity();
         }
         bankValueGp = totalValue;
+        // Set AFTER the sum, and only on a container we were actually handed.
+        // From here a 0 is a real, observed, empty bank. (2.143)
+        bankSeen = true;
     }
 
     private void updateEquipment(ItemContainer container)
@@ -4936,6 +4955,11 @@ public class GEVisualAidPlugin extends Plugin
                 + "settings_open=" + settingsOpen + "\n"
                 + "inventory_value_gp=" + inventoryValueGp + "\n"
                 + "bank_value_gp=" + bankValueGp + "\n"
+                // THE ZERO HAS TO SAY WHICH KIND IT IS. `container` = a bank
+                // container has been read, so the number (0 included) is real.
+                // `never_opened` = no bank seen this session, so 0 is UNKNOWN
+                // and total_wealth_gp is understated by whatever is banked.
+                + "bank_value_source=" + (bankSeen ? "container" : "never_opened") + "\n"
                 + "equipment_value_gp=" + equipmentValueGp + "\n"
                 + "ge_slots_value_gp=" + geValue + "\n"
                 + "total_wealth_gp=" + totalWealth + "\n"
@@ -5053,6 +5077,10 @@ public class GEVisualAidPlugin extends Plugin
                 + "logout_open=false\nlogout_open_source=offline\n"
                 + "settings_open=false\n"
                 + "inventory_value_gp=0\nbank_value_gp=0\nequipment_value_gp=0\n"
+                // Present on BOTH headers so a reader never has to tell a
+                // missing field from a missing value. Logged out the zeros are
+                // deliberate, not an unread bank. (2.143)
+                + "bank_value_source=offline\n"
                 + "ge_slots_value_gp=0\ntotal_wealth_gp=0\n"
                 + buildPortfolioState()
                 // Logged out there is no portfolio to read, and "no_copilot"

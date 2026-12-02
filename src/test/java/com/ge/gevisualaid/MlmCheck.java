@@ -1381,6 +1381,37 @@ public class MlmCheck
         eq("the one-hop pass skips a decoy instead of binding it",
                 fSrc.contains("if (!isPreferencesManager(v)) continue;"), true);
 
+        // 2.143 - AN UNREAD BANK AND AN EMPTY BANK WERE THE SAME ZERO.
+        //
+        // `updateBank` only runs on a bank container the game hands us, i.e.
+        // after the bank has been OPENED, and `bankValueGp` starts at 0. So
+        // `bank_value_gp=0` meant EITHER "the bank is empty" OR "nobody has
+        // opened it since this client started" - and that zero is a term in
+        // `total_wealth_gp`, which the tracker samples into wealth_snapshots
+        // and which the capital-usage floor is computed from. An unopened
+        // bank understated wealth silently, in the one number used to decide
+        // how much money to put on an account.
+        //
+        // Confirmed live on Credit 2026-12-02: bank_value_gp=0 against
+        // inventory 241.7m, with no way to tell which kind of zero it was.
+        eq("the flag starts false, so an unread bank cannot claim to be empty",
+                fSrc.contains("private boolean bankSeen = false;"), true);
+        // It must be set INSIDE updateBank - setting it anywhere a tick runs
+        // would mark the bank seen without one ever being read, which is the
+        // bug wearing the fix's clothes.
+        eq("and is set only after a real container has been summed",
+                fSrc.contains("bankValueGp = totalValue;\n        // Set AFTER the sum, and only on a container we were actually handed.\n        // From here a 0 is a real, observed, empty bank. (2.143)\n        bankSeen = true;"), true);
+        eq("the live header publishes which kind of zero it is",
+                fSrc.contains("\"bank_value_source=\" + (bankSeen ? \"container\" : \"never_opened\") + \"\\n\""), true);
+        // Present on BOTH headers: a field that disappears when logged out
+        // makes a reader tell a missing field from a missing value, which is
+        // the same ambiguity one level up.
+        eq("and the logged-out header publishes it too",
+                fSrc.contains("\"bank_value_source=offline\\n\""), true);
+        eq("bank_value_source sits beside bank_value_gp, not somewhere else",
+                fSrc.indexOf("bank_value_source=\" + (bankSeen")
+                        > fSrc.indexOf("\"bank_value_gp=\" + bankValueGp"), true);
+
         // 2.123 - TIMERS AND BUFFS.
         //
         // Josh asked for the goading, divine, imbued heart, cannon and
