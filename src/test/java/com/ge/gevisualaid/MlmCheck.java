@@ -2527,6 +2527,28 @@ public class MlmCheck
                         "copilotSlotProfitSource = \"no_profitcalc:\" + copilotProfitRoute"), 1);
             eq("2.145 an untracked item is distinguished from a broken link",
                     countOccurrences(code2, "copilotSlotProfitSource = \"untracked_no_buy_price\""), 1);
+
+            // THE ORDER IS LOAD-BEARING, like the hold-ground walk test. The
+            // buy-slot guard reads offerType, and onGrandExchangeOfferChanged
+            // sets it in a FIRST switch and calls getCopilotProfit in a SECOND.
+            // Were the call to move above the assignment, a slot would be
+            // judged on the PREVIOUS offer's type - "" the first time a slot is
+            // ever used, so the very first sale of a session would be skipped
+            // and nothing would look wrong.
+            int iType = code2.indexOf("s.setOfferType(\"sell\")");
+            int iCall = code2.indexOf("s.setCopilotProfitGp(getCopilotProfit(s))");
+            eq("2.145 offerType is set BEFORE the profit is asked for",
+                    iType >= 0 && iCall > iType, true);
+            // ORDER ALONE WAS NOT ENOUGH, and the prove-red run showed it:
+            // deleting `case SELLING:` from that switch left `case SOLD:
+            // setOfferType("sell")` behind, so the string was still present and
+            // still earlier, and the assertion passed - while a live SELLING
+            // offer would have reached the guard with the PREVIOUS offer's type
+            // and been skipped. The state that matters has to be named.
+            eq("2.145 and a SELLING offer is what gets typed, not only a SOLD one",
+                    java.util.regex.Pattern
+                        .compile("case SELLING:[^;]*setOfferType\\(\"sell\"\\)")
+                        .matcher(code2).find(), true);
         }
 
         System.out.println(fails == 0 ? "MlmCheck: PASS" : ("MlmCheck: " + fails + " FAILURE(S)"));
