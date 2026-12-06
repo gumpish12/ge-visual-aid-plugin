@@ -2377,6 +2377,104 @@ public class MlmCheck
         eq("and no longer reads the scene toggle to explain itself",
                 src.contains("sceneOn = config.sceneTrackingEnabled()"), false);
 
+        // ------------------------------------------------------------------
+        // 2.144 - THE PROFITCALCULATOR ROUTE MUST SURVIVE COPILOT RENAMING
+        // THE THING THAT HOLDS IT, BECAUSE IT JUST DID.
+        //
+        // 2026-12-06: Copilot shipped a build that deleted
+        // controller/TooltipController, the single field we hopped through.
+        // Every hold, the portfolio breakdown and the GE/hold split published
+        // blank on all three VMs and the feed called it "no_copilot" while
+        // Copilot was loaded and linking its own preferences fine.
+        //
+        // These four cases are the old shape, today's shape, A SHAPE NOBODY HAS
+        // SEEN YET, and nothing at all. The third is the one with value: it is
+        // the next rename, and a checker that only pinned today's field name
+        // would go green on exactly the morning this breaks again.
+        {
+            GEVisualAidPlugin inst = new GEVisualAidPlugin();
+            Method find = c.getDeclaredMethod("findProfitCalculator", Object.class);
+            find.setAccessible(true);
+            java.lang.reflect.Field routeF = c.getDeclaredField("copilotProfitRoute");
+            routeF.setAccessible(true);
+
+            Object v = find.invoke(inst, new OldCopilotLike());
+            eq("2.144 the 05/12 Copilot shape still resolves", v != null, true);
+            eq("2.144 ... by name", routeF.get(inst), "field:tooltipController");
+
+            v = find.invoke(inst, new NewCopilotLike());
+            eq("2.144 today's shape resolves with tooltipController DELETED", v != null, true);
+            eq("2.144 ... via slotProfitColorizer, present in both jars",
+                    routeF.get(inst), "field:slotProfitColorizer");
+
+            v = find.invoke(inst, new FutureCopilotLike());
+            eq("2.144 a holder NOBODY HAS SEEN is still found, by type", v != null, true);
+            eq("2.144 ... and says it was a type scan",
+                    routeF.get(inst), "typescan:somethingNobodyHasSeen");
+
+            v = find.invoke(inst, new DirectCopilotLike());
+            eq("2.144 one held directly on the plugin resolves too", v != null, true);
+            eq("2.144 ... named as direct", routeF.get(inst), "direct:profitCalculator");
+
+            v = find.invoke(inst, new BareCopilotLike());
+            eq("2.144 nothing holding one returns null rather than throwing", v, null);
+            eq("2.144 ... and NAMES that, so it is not read as 'no portfolio'",
+                    routeF.get(inst), "no_holder_found");
+
+            // AND THE PLUGIN HAS TO ACTUALLY CALL IT EVERY TICK. 2.75, 2.92 and
+            // this are the same bug three times: a correct resolver behind a
+            // gate that shut for the session. A resolver nothing consults is the
+            // same as no resolver, so assert the CALL, from onGameTick's own body.
+            String pcSrc = new String(java.nio.file.Files.readAllBytes(
+                    java.nio.file.Paths.get("src/main/java/com/ge/gevisualaid",
+                            "GEVisualAidPlugin.java")),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            // Comments stripped before asserting any call: every phrase below is
+            // also WRITTEN ABOUT in the comments above it, so a bare search
+            // would pass with the code deleted - the weak key this suite has
+            // now been bitten by six times.
+            String noComments = pcSrc.replaceAll("(?m)^\\s*//.*$", "")
+                                   .replaceAll("(?s)/\\*.*?\\*/", "");
+            eq("2.144 refreshCopilotProfitCalculator is CALLED, not just defined",
+                    countOccurrences(noComments,"refreshCopilotProfitCalculator();") >= 1, true);
+            // It must sit beside the prefs refresh, i.e. OUTSIDE the
+            // suggestionManager gate. Inside it, it would never run again.
+            int iPcGate  = noComments.indexOf("if (suggestionManager == null)");
+            int iPcPrefs = noComments.indexOf("refreshCopilotPreferences();");
+            int iPcProf  = noComments.indexOf("refreshCopilotProfitCalculator();");
+            // Asserted against the PREFS refresh, not against the gate's start.
+            // "after the gate's first character" is satisfied by sitting INSIDE
+            // the gate block, which is the failure mode — the prove-red run put
+            // the call just above linkToCopilot() and the earlier form passed.
+            // refreshCopilotPreferences() is already established as being
+            // outside it (2.92), so "at or after that line" is the real rule.
+            eq("2.144 and OUTSIDE the suggestionManager gate, beside the prefs refresh",
+                    iPcGate >= 0 && iPcPrefs > iPcGate && iPcProf > iPcPrefs, true);
+            // And linkToCopilot must still resolve it at link time, or the first
+            // reading is up to COPILOT_PROFIT_RETRY_TICKS late for no reason.
+            eq("2.144 linkToCopilot still calls the resolver",
+                    countOccurrences(noComments, "profitCalculator = findProfitCalculator(p);") >= 1, true);
+            // The mislabel must not come back: profitCalculator==null may not
+            // report itself as Copilot being absent.
+            eq("2.144 a null ProfitCalculator no longer reports 'no_copilot'",
+                    countOccurrences(noComments,"if (profitCalculator == null)      source = \"no_copilot\""), 0);
+            eq("2.144 it reports no_profitcalc with the route instead",
+                    countOccurrences(noComments,"source = \"no_profitcalc:\" + copilotProfitRoute") >= 1, true);
+            // ASSERTED AS TWO DISTINCT EMIT SITES, NOT AS A COUNT OF THE NAME.
+            // The first attempt was countOccurrences(...) >= 2, and deleting the
+            // live emit still passed: the phrase also sits in a log.warn STRING
+            // LITERAL, which stripping comments does not remove, so the count
+            // stayed at two. A field name that also appears in a message is the
+            // weak key this suite has now been bitten by seven times - assert
+            // the emit, not the word.
+            eq("2.144 the route is published on the LIVE branch",
+                    countOccurrences(noComments,
+                        "return \"copilot_profitcalc_route=\" + copilotProfitRoute + \"\\n\""), 1);
+            eq("2.144 and on the LOGGED-OUT branch, so it never just vanishes",
+                    countOccurrences(noComments,
+                        "+ \"copilot_profitcalc_route=\" + copilotProfitRoute + \"\\n\""), 1);
+        }
+
         System.out.println(fails == 0 ? "MlmCheck: PASS" : ("MlmCheck: " + fails + " FAILURE(S)"));
         if (fails != 0) System.exit(1);
     }
@@ -2431,5 +2529,53 @@ public class MlmCheck
     {
         public Object get()        { return null; }
         public boolean hasAccount(){ return true; }
+    }
+
+    /**
+     * 2.144 - stand-ins for Copilot's plugin object in four shapes. Matched on
+     * the TYPE's simple name, so this class must be called exactly
+     * ProfitCalculator; that is the same string the real
+     * com.flippingcopilot.util.ProfitCalculator has, and that class is
+     * byte-identical between the 05/12 and 06/12 jars. Only the route moved.
+     */
+    public static class ProfitCalculator
+    {
+        public long getProfitByItemName(String s) { return 1L; }
+    }
+
+    public static class HolderLike
+    {
+        public ProfitCalculator profitCalculator = new ProfitCalculator();
+    }
+
+    /** The 05/12 Copilot: reached through tooltipController. */
+    public static class OldCopilotLike
+    {
+        public HolderLike tooltipController = new HolderLike();
+    }
+
+    /** The 06/12 Copilot: tooltipController DELETED, colorizer still there. */
+    public static class NewCopilotLike
+    {
+        public HolderLike slotProfitColorizer = new HolderLike();
+        public String     geOfferTooltipOverlay = null;   // present but null, as a new field can be
+    }
+
+    /** The NEXT rename. No name here is one we know; only the type is. */
+    public static class FutureCopilotLike
+    {
+        public HolderLike somethingNobodyHasSeen = new HolderLike();
+    }
+
+    /** Held straight on the plugin with no intermediate object. */
+    public static class DirectCopilotLike
+    {
+        public ProfitCalculator profitCalculator = new ProfitCalculator();
+    }
+
+    /** Copilot present, nothing holding a ProfitCalculator at all. */
+    public static class BareCopilotLike
+    {
+        public String irrelevant = "x";
     }
 }

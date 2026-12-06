@@ -203,6 +203,14 @@ public class GEVisualAidPlugin extends Plugin
     private boolean          copilotPrefsWarned           = false;
     private Plugin           apmPlugin                    = null;
     private Object           profitCalculator             = null;  // com.flippingcopilot.util.ProfitCalculator
+    // 2.144: the ROUTE to it, remembered as Fields and re-read every tick, for
+    // exactly the reasons 2.75/2.92 give. Copilot deleted the holder we went
+    // through (tooltipController) on 2026-12-06 and every hold went blank.
+    private Field            copilotProfitHolderField     = null;  // field on the plugin
+    private Field            copilotProfitField           = null;  // field on that holder
+    private String           copilotProfitRoute           = "not_linked";
+    private int              copilotProfitRetryTicks      = 0;
+    private boolean          copilotProfitWarned          = false;
     private NavigationButton navButton;
 
     private final SlotState[]     slots          = new SlotState[8];
@@ -1887,7 +1895,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.143";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.144";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -2986,6 +2994,11 @@ public class GEVisualAidPlugin extends Plugin
         copilotPrefsOuterField       = null;   // 2.140
         copilotPrefsRoute            = "not_linked";
         copilotPrefsRetryTicks       = 0;
+        copilotProfitHolderField     = null;   // 2.144
+        copilotProfitField           = null;
+        copilotProfitRoute           = "not_linked";
+        copilotProfitRetryTicks      = 0;
+        copilotProfitWarned          = false;
         copilotPrefsWarned           = false;
         apmPlugin                    = null;
         profitCalculator             = null;
@@ -3781,6 +3794,13 @@ public class GEVisualAidPlugin extends Plugin
         // lifetime — it arrives at login, long after suggestionManager exists.
         // See refreshCopilotPreferences().
         refreshCopilotPreferences();
+
+        // 2.144: and the ProfitCalculator, for the same reason in the same
+        // place. The gate above shut for the session before Copilot's 06/12
+        // update had even been downloaded, so without this the holds stayed
+        // blank until RuneLite was restarted — which nobody knew to do, because
+        // the feed blamed Copilot for being absent.
+        refreshCopilotProfitCalculator();
 
         // 2.96: one-shot seed per login. ItemContainerChanged covers every
         // moment the inventory or worn slots DIFFER, but a plugin enabled
@@ -5086,6 +5106,10 @@ public class GEVisualAidPlugin extends Plugin
                 // Logged out there is no portfolio to read, and "no_copilot"
                 // would blame Copilot for the client sitting at the login
                 // screen. Name the real reason. (2.104)
+                // 2.144: the route is published on BOTH branches, or a reader
+                // comparing two VMs sees the field vanish while logged out and
+                // cannot tell that from an older plugin that never had it.
+                + "copilot_profitcalc_route=" + copilotProfitRoute + "\n"
                 + "portfolio_items_source=offline\n"
                 + "portfolio_items_count=0\n"
                 + "portfolio_items_dropped=0\n"
@@ -11483,6 +11507,13 @@ public class GEVisualAidPlugin extends Plugin
             copilotPrefsField = null; copilotPrefsOuterField = null; // 2.140
             copilotPrefsRoute = "not_linked";
             copilotPrefsRetryTicks = 0; copilotPrefsWarned = false;
+            // 2.144: the ProfitCalculator route is a cached Field pair on
+            // objects the restart is about to rebuild, so it must be dropped
+            // here too — a stale Field reads from an orphaned holder and the
+            // holds would publish numbers nobody is updating any more.
+            copilotProfitHolderField = null; copilotProfitField = null;
+            copilotProfitRoute = "not_linked";
+            copilotProfitRetryTicks = 0; copilotProfitWarned = false;
             log.info("GEVisualAid: dropped the Copilot links ahead of a restart");
         }
     }
@@ -15664,20 +15695,14 @@ public class GEVisualAidPlugin extends Plugin
             // after a Copilot refactor, silently blanking every copilot_* pref.
             suggestionPreferencesManager = findPreferencesManager(p);
 
-            // Grab profitCalculator via tooltipController
-            Object tooltipController = getField(p, "tooltipController");
-            if (tooltipController != null)
-            {
-                profitCalculator = getField(tooltipController, "profitCalculator");
-                if (profitCalculator != null)
-                    log.info("GEVisualAid: linked to Copilot ProfitCalculator successfully");
-                else
-                    log.warn("GEVisualAid: tooltipController found but profitCalculator field missing");
-            }
-            else
-            {
-                log.warn("GEVisualAid: tooltipController field not found on FlippingCopilotPlugin");
-            }
+            // 2.144: was a single hardcoded hop through `tooltipController`.
+            // Copilot DELETED that class on 2026-12-06 (measured: it is in the
+            // 05/12 jar and gone from the 06/12 one, replaced by
+            // ui/GeOfferTooltipOverlay), so the hop returned null, every
+            // portfolio and holds field published blank, and all three VMs
+            // reported it as "no_copilot" — which was false, because Copilot was
+            // right there and its preferences were linking fine.
+            profitCalculator = findProfitCalculator(p);
 
             if (suggestionManager != null)
                 log.info("GEVisualAid: linked to Copilot suggestionManager successfully");
@@ -15775,6 +15800,188 @@ public class GEVisualAidPlugin extends Plugin
         try { v.getClass().getMethod("getTimeframe"); return true; }
         catch (NoSuchMethodException e) { return false; }
         catch (Exception e) { return false; }
+    }
+
+    // 2.144: FIND THE PROFIT CALCULATOR BY TYPE, NOT BY THE NAME OF WHAT HOLDS
+    // IT. This is V2.18's findPreferencesManager applied to the second
+    // reflected object that has now moved under us.
+    //
+    // WHAT HAPPENED. Josh, 2026-12-06: "I don't think the holds are correctly
+    // tracking anymore in tracker ... no breakdown — plugin says no_copilot" on
+    // all three VMs. Copilot shipped a build that morning (two jars side by side
+    // in .runelite/plugins, 05/12 07:40 and 06/12 08:36) which DELETED
+    // controller/TooltipController — the single object we hopped through to
+    // reach the ProfitCalculator. One `getField(p, "tooltipController")`
+    // returning null blanked every holds figure, the portfolio breakdown and the
+    // GE/hold split.
+    //
+    // THE CLASS WE ACTUALLY WANT NEVER CHANGED. util/ProfitCalculator is in both
+    // jars and `portfolioStateRS`, `buildSummaryData` and
+    // `buildGeQuantitiesByItemId` are identical between them — so nothing about
+    // the data moved. Only the route did. A route pinned to one field name is a
+    // lookup table with one row, and this file forbids those because they
+    // MISLABEL RATHER THAN FAIL LOUDLY: the holds panel read "+0 GP, none of it
+    // listed yet" all morning, which is a sentence about a portfolio, not about
+    // a broken link.
+    //
+    // So: try the holders we know by name first, because that is one get() and
+    // deterministic — and `slotProfitColorizer` is present in BOTH builds, so
+    // this resolves on the old jar and the new one with no rollout ordering.
+    // Then, if every name fails, SCAN every field of the plugin for anything
+    // holding a field whose type is named ProfitCalculator. The next rename
+    // costs nothing.
+    //
+    // Matching on the TYPE's simple name rather than an imported class is
+    // deliberate: this plugin does not compile against Copilot at all, so there
+    // is no type here to compare with.
+    private Object findProfitCalculator(Object plugin)
+    {
+        copilotProfitHolderField = null;
+        copilotProfitField       = null;
+
+        // Fast, deterministic path: holders we have actually seen hold one.
+        // tooltipController last, because it is the one that just died.
+        for (String holderName : new String[]{ "slotProfitColorizer", "geOfferTooltipOverlay",
+                                               "suggestionPanel", "tooltipController" })
+        {
+            try
+            {
+                Field hf = findDeclaredField(plugin.getClass(), holderName);
+                if (hf == null) continue;
+                hf.setAccessible(true);
+                Object holder = hf.get(plugin);
+                if (holder == null) continue;
+                Field pf = findFieldOfType(holder.getClass(), "ProfitCalculator");
+                if (pf == null) continue;
+                pf.setAccessible(true);
+                Object v = pf.get(holder);
+                if (v == null) continue;
+                copilotProfitHolderField = hf;
+                copilotProfitField       = pf;
+                copilotProfitRoute       = "field:" + holderName;
+                copilotProfitWarned      = false;
+                log.info("GEVisualAid: ProfitCalculator linked via '{}' (type {})",
+                        holderName, v.getClass().getSimpleName());
+                return v;
+            }
+            catch (Exception ignored) { }
+        }
+
+        // Durable path: every field on the plugin, looking for the TYPE.
+        Class<?> cls = plugin.getClass();
+        while (cls != null)
+        {
+            for (Field hf : cls.getDeclaredFields())
+            {
+                try
+                {
+                    hf.setAccessible(true);
+                    Object holder = hf.get(plugin);
+                    if (holder == null) continue;
+                    // The plugin might hold one directly as well as via a holder.
+                    if (holder.getClass().getSimpleName().equals("ProfitCalculator"))
+                    {
+                        copilotProfitHolderField = hf;
+                        copilotProfitField       = null;      // the field IS it
+                        copilotProfitRoute       = "direct:" + hf.getName();
+                        copilotProfitWarned      = false;
+                        log.info("GEVisualAid: ProfitCalculator found directly on field '{}'", hf.getName());
+                        return holder;
+                    }
+                    Field pf = findFieldOfType(holder.getClass(), "ProfitCalculator");
+                    if (pf == null) continue;
+                    pf.setAccessible(true);
+                    Object v = pf.get(holder);
+                    if (v == null) continue;
+                    copilotProfitHolderField = hf;
+                    copilotProfitField       = pf;
+                    copilotProfitRoute       = "typescan:" + hf.getName();
+                    copilotProfitWarned      = false;
+                    log.info("GEVisualAid: ProfitCalculator linked by TYPE SCAN via '{}'", hf.getName());
+                    return v;
+                }
+                catch (Exception ignored) { }
+            }
+            cls = cls.getSuperclass();
+        }
+
+        copilotProfitRoute = "no_holder_found";
+        if (!copilotProfitWarned)
+        {
+            copilotProfitWarned = true;
+            log.warn("GEVisualAid: no field on FlippingCopilotPlugin holds a ProfitCalculator — "
+                    + "holds and portfolio will publish blank with copilot_profitcalc_route=no_holder_found");
+        }
+        return null;
+    }
+
+    /** First field on cls (or a superclass) whose type's simple name matches. */
+    private Field findFieldOfType(Class<?> cls, String typeSimpleName)
+    {
+        while (cls != null)
+        {
+            for (Field f : cls.getDeclaredFields())
+                if (f.getType().getSimpleName().equals(typeSimpleName)) return f;
+            cls = cls.getSuperclass();
+        }
+        return null;
+    }
+
+    /** Declared field by name, walking superclasses; null rather than throwing. */
+    private Field findDeclaredField(Class<?> cls, String name)
+    {
+        while (cls != null)
+        {
+            try { return cls.getDeclaredField(name); }
+            catch (NoSuchFieldException ignored) { cls = cls.getSuperclass(); }
+        }
+        return null;
+    }
+
+    // 2.144: and RE-READ IT EVERY TICK, which is the half that made this a
+    // whole-morning outage rather than a restart. linkToCopilot() runs only
+    // behind `if (suggestionManager == null)`, and suggestionManager is built at
+    // Copilot's startUp, so that gate shut for the session before Copilot's own
+    // update had even been loaded. 2.92 fixed exactly this for the preferences
+    // manager and left the ProfitCalculator on the old footing — the same trap
+    // in the same function, for the third time (2.75 Rooftop, 2.92 prefs, this).
+    //
+    // Cheap path is two get()s. The expensive scan runs only while we have
+    // nothing, and then only every COPILOT_PROFIT_RETRY_TICKS. A throw leaves
+    // the existing link exactly as it was: a failed refresh must never be worse
+    // than not refreshing.
+    private static final int COPILOT_PROFIT_RETRY_TICKS = 50;   // ~30s at 600ms
+
+    private void refreshCopilotProfitCalculator()
+    {
+        if (copilotPlugin == null) return;
+
+        if (copilotProfitHolderField != null)
+        {
+            try
+            {
+                Object holder = copilotProfitHolderField.get(copilotPlugin);
+                if (holder != null)
+                {
+                    Object v = (copilotProfitField == null)
+                             ? holder
+                             : copilotProfitField.get(holder);
+                    if (v != null) { profitCalculator = v; return; }
+                }
+            }
+            catch (Exception ignored) { }
+        }
+
+        if (profitCalculator != null && copilotProfitHolderField != null) return;
+
+        if (++copilotProfitRetryTicks < COPILOT_PROFIT_RETRY_TICKS) return;
+        copilotProfitRetryTicks = 0;
+        try
+        {
+            Object v = findProfitCalculator(copilotPlugin);
+            if (v != null) profitCalculator = v;
+        }
+        catch (Exception ignored) { }
     }
 
     private Object findPreferencesManager(Object plugin)
@@ -16524,7 +16731,17 @@ public class GEVisualAidPlugin extends Plugin
         try
         {
             Object portfolioState = getPortfolioState();
-            if (profitCalculator == null)      source = "no_copilot";
+            // 2.144: THESE ARE TWO DIFFERENT FAULTS AND THEY WERE ONE WORD.
+            // `no_copilot` sent Josh and me looking for a missing plugin on
+            // 2026-12-06 while Copilot was loaded, running, and linking its
+            // preferences perfectly — what was actually null was the
+            // ProfitCalculator, because Copilot had deleted the field we
+            // reached it through. The repair for "Copilot is not installed" and
+            // the repair for "our route into Copilot has moved" have nothing in
+            // common, so they must not share a label. The route is carried too,
+            // so the feed says which hop failed rather than only that one did.
+            if (copilotPlugin == null)         source = "no_copilot";
+            else if (profitCalculator == null) source = "no_profitcalc:" + copilotProfitRoute;
             else if (portfolioState == null)   source = "no_state";
             else
             {
@@ -16678,7 +16895,12 @@ public class GEVisualAidPlugin extends Plugin
         else if (geValue + holdValue == s[3]) splitCheck = "ok";
         else                               splitCheck = "mismatch:" + (geValue + holdValue - s[3]);
 
-        return "portfolio_items_source=" + source + "\n"
+        // 2.144: the ROUTE, published whether or not it worked. "field:...",
+        // "typescan:...", "direct:..." and "no_holder_found" are four different
+        // states and only the last is a fault; a typescan hit also says Copilot
+        // renamed something and the fast path needs its new name adding.
+        return "copilot_profitcalc_route=" + copilotProfitRoute + "\n"
+                + "portfolio_items_source=" + source + "\n"
                 + "portfolio_items_count=" + count + "\n"
                 + "portfolio_items_dropped=" + dropped + "\n"
                 + "portfolio_items_profit_sum=" + sum + "\n"
