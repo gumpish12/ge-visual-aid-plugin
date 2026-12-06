@@ -211,6 +211,12 @@ public class GEVisualAidPlugin extends Plugin
     private String           copilotProfitRoute           = "not_linked";
     private int              copilotProfitRetryTicks      = 0;
     private boolean          copilotProfitWarned          = false;
+    // 2.144: WHY slot_N_copilot_profit is whatever it is. A row of zeros is the
+    // one thing this field can publish that looks like an answer, and the EOD
+    // Pushover adds it up, so "no method" and "nothing to sell" must not look
+    // alike. Set only on slots actually asked about, so it reflects the last
+    // real attempt rather than being reset to nothing by empty slots after it.
+    private String           copilotSlotProfitSource      = "no_reading_yet";
     private NavigationButton navButton;
 
     private final SlotState[]     slots          = new SlotState[8];
@@ -1895,7 +1901,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.144";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.145";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -3285,7 +3291,7 @@ public class GEVisualAidPlugin extends Plugin
             case SELLING:
                 s.setStatus("selling");
                 // Re-apply any profit we already saw from the tooltip for this item
-                s.setCopilotProfitGp(getCopilotProfit(s.getItemName()));
+                s.setCopilotProfitGp(getCopilotProfit(s));   // 2.144: by item id + price, not name
                 break;
             case SOLD:
                 s.setStatus("complete");
@@ -3304,19 +3310,67 @@ public class GEVisualAidPlugin extends Plugin
 
 
     /**
-     * Ask Copilot's ProfitCalculator for the profit-per-item for a given item name.
-     * Returns 0 if Copilot is not loaded or the item is not tracked.
+     * Copilot's estimated profit PER ITEM for a selling slot, in raw GP.
+     * 0 means "no answer", for any of the reasons copilotSlotProfitSource names.
+     *
+     * 2.144: WAS getProfitByItemName(itemName), WHICH COPILOT DELETED in the
+     * same 2026-12-06 build that moved the ProfitCalculator itself. This field
+     * is what the flipper's End-of-Day "Expected GE profit" Pushover adds up,
+     * so it went from a figure to a row of zeros with nothing saying why.
+     *
+     * THE OBVIOUS REPLACEMENT IS A TRAP. calculateSlotProfit(int) is right
+     * there and takes a slot index, but its bytecode ends
+     * `... calculateProfitPerItem(...) * getTotalQuantity()` - it is a SLOT
+     * TOTAL. Dropping it in here would have multiplied every figure by the
+     * stack size and inflated the Pushover rather than fixing it, which is the
+     * mislabel-rather-than-fail-loudly trap paid for in real money.
+     *
+     * calculateProfitPerItem(int, long) is the pre-multiplication value, is
+     * present in BOTH the 05/12 and 06/12 jars - so there is no rollout
+     * ordering problem - and resolves the buy price internally exactly as
+     * calculateSlotProfit does. Verified by javap against the installed jars,
+     * not from Copilot's source in incoming/ (2.99: the hub serves a different
+     * build per client version, so only the jar says what exists).
      */
-    private long getCopilotProfit(String itemName)
+    private long getCopilotProfit(SlotState s)
     {
-        if (profitCalculator == null || itemName == null || itemName.isEmpty()) return 0;
+        if (profitCalculator == null)
+        {
+            copilotSlotProfitSource = "no_profitcalc:" + copilotProfitRoute;
+            return 0;
+        }
+        if (s == null || s.getItemId() <= 0 || s.getPriceEach() <= 0) return 0;
+        // A BUYING SLOT HAS NO SELL PROFIT, and Copilot's own calculateSlotProfit
+        // checks the offer status before computing anything. Asked about a buy
+        // slot, calculateProfitPerItem would answer with what you WOULD make
+        // selling at the price you are buying at - a real-looking number for a
+        // thing that has not happened. 0 is this field's documented value for a
+        // buying slot and stays that way.
+        if (!"sell".equals(s.getOfferType())) return 0;
         try
         {
-            return (long) invoke(profitCalculator, "getProfitByItemName", itemName);
+            // The TWO-arg overload: Copilot resolves the buy price itself via
+            // portfolioUnitBuyPrice(itemId), so this is exactly the per-item
+            // figure its own calculateSlotProfit multiplies by quantity.
+            // Boxed deliberately - Method.invoke unboxes Integer->int and
+            // Long->long, and an Integer handed to a long parameter throws.
+            Object v = invoke(profitCalculator, "calculateProfitPerItem",
+                              Integer.valueOf(s.getItemId()), Long.valueOf(s.getPriceEach()));
+            if (v == null)
+            {
+                // Copilot returns null when it has no buy price for the item -
+                // it is not tracked in the portfolio. A real answer, not a fault.
+                copilotSlotProfitSource = "untracked_no_buy_price";
+                return 0;
+            }
+            copilotSlotProfitSource = "calculateProfitPerItem";
+            return ((Number) v).longValue();
         }
         catch (Exception e)
         {
-            log.debug("GEVisualAid: getProfitByItemName({}) failed: {}", itemName, e.getMessage());
+            copilotSlotProfitSource = "error:" + e.getClass().getSimpleName();
+            log.debug("GEVisualAid: calculateProfitPerItem({}, {}) failed: {}",
+                    s.getItemId(), s.getPriceEach(), e.getMessage());
             return 0;
         }
     }
@@ -5011,11 +5065,16 @@ public class GEVisualAidPlugin extends Plugin
             sb.append("slot_").append(i+1).append("_total=").append(s.getQuantityTotal()).append("\n");
             sb.append("slot_").append(i+1).append("_price=").append(s.getPriceEach()).append("\n");
             // Copilot estimated profit per item (0 = unknown / buying slot)
-            long cp = getCopilotProfit(s.getItemName());
+            long cp = getCopilotProfit(s);   // 2.144: by item id + price, not name
             sb.append("slot_").append(i+1).append("_copilot_profit=").append(cp).append("\n");
             sb.append("slot_").append(i+1).append("_copilot_profit_fmt=")
                     .append(cp != 0 ? session.formatGp(cp) : "").append("\n");
         }
+        // 2.144: AFTER the loop, so it describes the slots just published.
+        // Without it, "every slot reads 0" cannot be told from "nothing is for
+        // sale" - and on 2026-12-06 it was the first of those for a whole day
+        // while the End-of-Day Pushover quietly added the zeros up.
+        sb.append("copilot_slot_profit_source=").append(copilotSlotProfitSource).append("\n");
         return sb.toString();
     }
 

@@ -2475,6 +2475,60 @@ public class MlmCheck
                         "+ \"copilot_profitcalc_route=\" + copilotProfitRoute + \"\\n\""), 1);
         }
 
+        // ------------------------------------------------------------------
+        // 2.145 - THE PER-SLOT PROFIT, AFTER COPILOT DELETED THE METHOD, AND
+        // THE WRONG REPLACEMENT WAS SITTING RIGHT NEXT TO THE RIGHT ONE.
+        //
+        // slot_N_copilot_profit is what the flipper's End-of-Day "Expected GE
+        // profit" Pushover adds up. Copilot's 2026-12-06 build removed
+        // getProfitByItemName, so it published a row of zeros.
+        //
+        // calculateSlotProfit(int) looks like the replacement and is not: its
+        // bytecode ends `calculateProfitPerItem(...) * getTotalQuantity()`, so
+        // it is a SLOT TOTAL. Using it would have multiplied the figure by the
+        // stack size - a confidently wrong money number, which is worse than
+        // the zeros. These assertions exist to stop a later session reaching
+        // for the obvious name.
+        {
+            String pcSrc2 = new String(java.nio.file.Files.readAllBytes(
+                    java.nio.file.Paths.get("src/main/java/com/ge/gevisualaid",
+                            "GEVisualAidPlugin.java")),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            String code2 = pcSrc2.replaceAll("(?m)^\\s*//.*$", "")
+                                 .replaceAll("(?s)/\\*.*?\\*/", "");
+
+            eq("2.145 the per-item method is the one invoked",
+                    countOccurrences(code2, "invoke(profitCalculator, \"calculateProfitPerItem\""), 1);
+            // THE TRAP. Asserted on the stripped source, because the comments
+            // above the method NAME calculateSlotProfit several times to explain
+            // why it is wrong - so a search of the raw file would always hit.
+            eq("2.145 the slot-TOTAL method is never invoked",
+                    countOccurrences(code2, "calculateSlotProfit"), 0);
+            eq("2.145 and the deleted by-name method is gone from the code",
+                    countOccurrences(code2, "getProfitByItemName"), 0);
+
+            // Boxing is load-bearing: Method.invoke unboxes Long->long, and an
+            // Integer handed to a long parameter throws IllegalArgumentException
+            // at runtime - which would read as "Copilot changed again".
+            eq("2.145 the price is boxed as a Long, not an Integer",
+                    countOccurrences(code2, "Long.valueOf(s.getPriceEach())"), 1);
+
+            // A buying slot must stay 0. calculateProfitPerItem would happily
+            // answer with what you WOULD make selling at your buy price.
+            eq("2.145 a buying slot is never asked",
+                    countOccurrences(code2, "if (!\"sell\".equals(s.getOfferType())) return 0;"), 1);
+
+            // And the zeros have to say which kind of zero they are.
+            eq("2.145 the reason is published after the slot loop",
+                    countOccurrences(code2,
+                        "sb.append(\"copilot_slot_profit_source=\").append(copilotSlotProfitSource)"), 1);
+            eq("2.145 a missing ProfitCalculator is named as such, with the route",
+                    countOccurrences(code2,
+                        "copilotSlotProfitSource = \"no_profitcalc:\" + copilotProfitRoute"), 1);
+            eq("2.145 an untracked item is distinguished from a broken link",
+                    countOccurrences(code2, "copilotSlotProfitSource = \"untracked_no_buy_price\""), 1);
+        }
+
         System.out.println(fails == 0 ? "MlmCheck: PASS" : ("MlmCheck: " + fails + " FAILURE(S)"));
         if (fails != 0) System.exit(1);
     }
