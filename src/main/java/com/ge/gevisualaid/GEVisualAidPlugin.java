@@ -1901,7 +1901,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.145";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.146";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -3340,6 +3340,20 @@ public class GEVisualAidPlugin extends Plugin
             return 0;
         }
         if (s == null || s.getItemId() <= 0 || s.getPriceEach() <= 0) return 0;
+        // 2.146: OFFLINE IS NOT "UNTRACKED", AND 2.145 SAID IT WAS. Observed on
+        // two VMs sitting at the login screen: every selling slot reported
+        // copilot_slot_profit_source=untracked_no_buy_price, which sends a
+        // reader into Copilot's portfolio looking for a missing item when the
+        // real answer is that nobody is logged in. Copilot's portfolio has no
+        // buy prices while logged out, so the null branch below is reached for
+        // a completely different reason and was borrowing its word.
+        // portfolio_items_source has said "offline" since 2.144 - these two
+        // fields describe the same client and must not disagree about it.
+        if (client.getGameState() != GameState.LOGGED_IN)
+        {
+            copilotSlotProfitSource = "offline";
+            return 0;
+        }
         // A BUYING SLOT HAS NO SELL PROFIT, and Copilot's own calculateSlotProfit
         // checks the offer status before computing anything. Asked about a buy
         // slot, calculateProfitPerItem would answer with what you WOULD make

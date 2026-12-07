@@ -2528,6 +2528,18 @@ public class MlmCheck
             eq("2.145 an untracked item is distinguished from a broken link",
                     countOccurrences(code2, "copilotSlotProfitSource = \"untracked_no_buy_price\""), 1);
 
+            // 2.146 - OFFLINE IS NOT "UNTRACKED". Observed live on two VMs at the
+            // login screen: every selling slot said untracked_no_buy_price, which
+            // points a reader at Copilot's portfolio when the answer is that
+            // nobody is logged in. The offline test must come BEFORE the invoke,
+            // or the null return borrows the untracked word again.
+            eq("2.146 logged out is named offline, not untracked",
+                    countOccurrences(code2, "copilotSlotProfitSource = \"offline\""), 1);
+            int iOff     = code2.indexOf("copilotSlotProfitSource = \"offline\"");
+            int iPerItem = code2.indexOf("invoke(profitCalculator, \"calculateProfitPerItem\"");
+            eq("2.146 and that test comes BEFORE the call, not after it",
+                    iOff >= 0 && iPerItem > iOff, true);
+
             // THE ORDER IS LOAD-BEARING, like the hold-ground walk test. The
             // buy-slot guard reads offerType, and onGrandExchangeOfferChanged
             // sets it in a FIRST switch and calls getCopilotProfit in a SECOND.
