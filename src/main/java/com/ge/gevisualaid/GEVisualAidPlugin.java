@@ -1901,7 +1901,7 @@ public class GEVisualAidPlugin extends Plugin
     //
     //         Box source order is now: rooftop_object, agility_plugin
     //         (clickbox), agility_tile (the object's own tile), none.
-    static final String PLUGIN_OUTPUT_VERSION = "2.146";   // package-visible: the panel shows it
+    static final String PLUGIN_OUTPUT_VERSION = "2.147";   // package-visible: the panel shows it
 
     // ---- THE COPILOT PREFERENCES LINK (2.92) ------------------------------
     // Every copilot_* preference had been publishing BLANK on all three VMs,
@@ -3291,7 +3291,7 @@ public class GEVisualAidPlugin extends Plugin
             case SELLING:
                 s.setStatus("selling");
                 // Re-apply any profit we already saw from the tooltip for this item
-                s.setCopilotProfitGp(getCopilotProfit(s));   // 2.144: by item id + price, not name
+                s.setCopilotProfitGp(getCopilotProfit(s, slotIndex));   // 2.147: the SLOT TOTAL
                 break;
             case SOLD:
                 s.setStatus("complete");
@@ -3332,7 +3332,80 @@ public class GEVisualAidPlugin extends Plugin
      * not from Copilot's source in incoming/ (2.99: the hub serves a different
      * build per client version, so only the jar says what exists).
      */
-    private long getCopilotProfit(SlotState s)
+    /**
+     * 2.147 — THE FIELD WAS ALWAYS A SLOT TOTAL, AND 2.145 QUIETLY MADE IT A
+     * PER-ITEM MARGIN.
+     *
+     * Josh, 2026-12-08, reading the tracker's GE panel: *"Earlier this was
+     * giving an expected of 1,2,3gp profit which was definitely incorrect for
+     * thousands of runes etc."* He is right, and his screenshot proves it by
+     * arithmetic — Gumps-Branch showed:
+     *
+     *     Wrath rune      3,869/25,000 @ 325          +4 GP
+     *     Astral rune     5,000/25,000 @ 148          +3 GP
+     *     Zulrah's scales     0/25,530 @ 122          +1 GP
+     *     Gold ore       11,126/30,000 @ 126          +2 GP
+     *     Tormented synapse   0/2 @ 31,445,259   -276.6K GP
+     *     ----------------------------------------------------
+     *     account header                        -276.6K GP
+     *
+     * The header is the SUM of those, so a per-rune margin of 4gp is being
+     * added to a per-synapse margin of -276,600gp. That arithmetic is
+     * meaningless, and the flipper's End-of-Day "Expected GE profit" Pushover
+     * adds up the same numbers.
+     *
+     * WHAT 2.145 GOT RIGHT: Copilot's 2026-12-06 build really did delete
+     * `getProfitByItemName`. Verified again here with javap against both
+     * installed jars — present in the 05/12 build, gone from the 06/12 one.
+     *
+     * WHAT IT GOT WRONG IS THE SEMANTICS, and it is the whole bug. 2.145
+     * rejected `calculateSlotProfit(int)` on the grounds that multiplying by
+     * the stack size would "inflate" the figure. But the method it was
+     * REPLACING ended exactly the same way — this plugin's own comment on
+     * `buildCopilotPortfolioSplit` quotes Copilot's source:
+     *
+     *     return calculateProfitPerItem(...) * offer.getTotalQuantity();
+     *
+     * So the pre-2.145 value was a slot TOTAL. Swapping in the bare per-item
+     * figure did not prevent an inflation; it introduced a hundred-fold
+     * UNDERSTATEMENT, and every consumer — the panel, the per-account header,
+     * the grand total and the EOD Pushover — still reads the field as a total.
+     * A guard written against the wrong direction let the real fault straight
+     * through.
+     *
+     * `calculateSlotProfit(int)` is therefore the correct replacement and it
+     * restores the original meaning exactly. Measured from the bytecode of the
+     * jar the client actually loads (2.99 — the hub serves a different build
+     * per client version, so the jar and Copilot's source are two different
+     * questions):
+     *
+     *   - it guards on `getOfferStatus()` first, so a BUY slot returns without
+     *     computing — the same check this method used to hand-roll
+     *   - it returns null when `portfolioUnitBuyPrice(itemId)` is null, i.e.
+     *     the item is not tracked in the portfolio
+     *   - it ends `calculateProfitPerItem(...) * getTotalQuantity()` → `lmul`
+     *   - **it is present in BOTH the 05/12 and 06/12 jars**, so there is no
+     *     rollout ordering problem, which was the other reason 2.145 gave
+     *
+     * USING COPILOT'S OWN ARITHMETIC IS THE POINT (2.104). Multiplying the
+     * per-item value by our own `slot_N_total` here would be a second copy of
+     * their maths and would drift the first time they change it — and it would
+     * differ today, because they multiply by the offer's TOTAL quantity while
+     * our SlotState also carries the part already traded.
+     *
+     * THE KNOWN ASYMMETRY IS KEPT DELIBERATELY, because it is what the field
+     * has always meant: `getTotalQuantity()` is the whole offer including the
+     * filled part, so a half-filled sell offer is over-counted relative to the
+     * portfolio, which counts only what is still owned. That is Copilot's
+     * arithmetic in Copilot's helper. `portfolio_ge_profit` remains the
+     * post-tax valuation of the same holding and is the one to prefer for
+     * totals; this is the asking-price view. **They must never be summed.**
+     *
+     * The per-item figure is not lost — it is published beside this as
+     * `slot_N_copilot_profit_each`, so the margin per rune is still readable
+     * without being mistaken for the slot's worth.
+     */
+    private long getCopilotProfit(SlotState s, int slotIndex)
     {
         if (profitCalculator == null)
         {
@@ -3360,31 +3433,62 @@ public class GEVisualAidPlugin extends Plugin
         // selling at the price you are buying at - a real-looking number for a
         // thing that has not happened. 0 is this field's documented value for a
         // buying slot and stays that way.
+        // KEPT EVEN THOUGH calculateSlotProfit CHECKS IT TOO. Copilot returns a
+        // bare null for a buy slot AND for an untracked item, so without this
+        // the two collapse into one source string and need opposite repairs.
         if (!"sell".equals(s.getOfferType())) return 0;
         try
         {
-            // The TWO-arg overload: Copilot resolves the buy price itself via
-            // portfolioUnitBuyPrice(itemId), so this is exactly the per-item
-            // figure its own calculateSlotProfit multiplies by quantity.
-            // Boxed deliberately - Method.invoke unboxes Integer->int and
-            // Long->long, and an Integer handed to a long parameter throws.
-            Object v = invoke(profitCalculator, "calculateProfitPerItem",
-                              Integer.valueOf(s.getItemId()), Long.valueOf(s.getPriceEach()));
+            // Copilot's OWN slot total: offer-status guard, buy-price lookup
+            // and the multiply by getTotalQuantity, all inside their helper.
+            // Boxed deliberately - Method.invoke unboxes Integer->int, and the
+            // wrong box throws IllegalArgumentException, which would read as
+            // "Copilot changed again" rather than as our own bug.
+            Object v = invoke(profitCalculator, "calculateSlotProfit",
+                              Integer.valueOf(slotIndex));
             if (v == null)
             {
-                // Copilot returns null when it has no buy price for the item -
-                // it is not tracked in the portfolio. A real answer, not a fault.
+                // Null here means Copilot has no buy price for the item - it is
+                // not tracked in the portfolio. A real answer, not a fault.
                 copilotSlotProfitSource = "untracked_no_buy_price";
                 return 0;
             }
-            copilotSlotProfitSource = "calculateProfitPerItem";
+            copilotSlotProfitSource = "calculateSlotProfit";
             return ((Number) v).longValue();
         }
         catch (Exception e)
         {
             copilotSlotProfitSource = "error:" + e.getClass().getSimpleName();
-            log.debug("GEVisualAid: calculateProfitPerItem({}, {}) failed: {}",
-                    s.getItemId(), s.getPriceEach(), e.getMessage());
+            log.debug("GEVisualAid: calculateSlotProfit({}) failed: {}",
+                    slotIndex, e.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * 2.147 — the PER-ITEM margin, published beside the slot total.
+     *
+     * Not a second opinion on the same quantity: this is the number
+     * `calculateSlotProfit` multiplies, so `_each * slot_N_total` is the total
+     * on an untouched offer. It is here because "4gp a rune" is genuinely
+     * useful and was the only thing the field said between 2.145 and 2.147 —
+     * publishing it under its own name is what stops it being read as the
+     * slot's worth again. Returns 0 on every path the total returns 0 on.
+     */
+    private long getCopilotProfitEach(SlotState s)
+    {
+        if (profitCalculator == null) return 0;
+        if (s == null || s.getItemId() <= 0 || s.getPriceEach() <= 0) return 0;
+        if (client.getGameState() != GameState.LOGGED_IN) return 0;
+        if (!"sell".equals(s.getOfferType())) return 0;
+        try
+        {
+            Object v = invoke(profitCalculator, "calculateProfitPerItem",
+                              Integer.valueOf(s.getItemId()), Long.valueOf(s.getPriceEach()));
+            return v == null ? 0 : ((Number) v).longValue();
+        }
+        catch (Exception e)
+        {
             return 0;
         }
     }
@@ -5078,11 +5182,18 @@ public class GEVisualAidPlugin extends Plugin
             sb.append("slot_").append(i+1).append("_done=").append(s.getQuantityDone()).append("\n");
             sb.append("slot_").append(i+1).append("_total=").append(s.getQuantityTotal()).append("\n");
             sb.append("slot_").append(i+1).append("_price=").append(s.getPriceEach()).append("\n");
-            // Copilot estimated profit per item (0 = unknown / buying slot)
-            long cp = getCopilotProfit(s);   // 2.144: by item id + price, not name
+            // 2.147: THE SLOT TOTAL, which is what every consumer reads this
+            // as - the panel, the per-account header, the grand total and the
+            // EOD Pushover. 2.145 published the per-item margin here and the
+            // Pushover quietly added up margins. 0 = unknown / buying slot.
+            long cp = getCopilotProfit(s, i);
             sb.append("slot_").append(i+1).append("_copilot_profit=").append(cp).append("\n");
             sb.append("slot_").append(i+1).append("_copilot_profit_fmt=")
                     .append(cp != 0 ? session.formatGp(cp) : "").append("\n");
+            // 2.147: the margin per item, under its own name so it cannot be
+            // mistaken for the slot's worth the way it was for two days.
+            long cpe = getCopilotProfitEach(s);
+            sb.append("slot_").append(i+1).append("_copilot_profit_each=").append(cpe).append("\n");
         }
         // 2.144: AFTER the loop, so it describes the slots just published.
         // Without it, "every slot reads 0" cannot be told from "nothing is for
@@ -16663,9 +16774,10 @@ public class GEVisualAidPlugin extends Plugin
      *
      * He is right, and the suite has been inviting that reading since V9.01,
      * where the tracker’s own comment claims the two are "distinct". They are
-     * not. Read in Copilot’s `ProfitCalculator.getProfitByItemName`, which is
-     * what feeds every `slot_N_copilot_profit` and therefore the GE expected
-     * total:
+     * not. Read in Copilot’s `ProfitCalculator.getProfitByItemName`, which fed
+     * every `slot_N_copilot_profit` until Copilot deleted it on 2026-12-06 —
+     * the field now comes from `calculateSlotProfit(int)` (2.147), which ends
+     * in the same multiply, so the reasoning below is unchanged:
      *
      *     if (offer == null || !offer.getOfferStatus().equals(OfferStatus.SELL))
      *         continue;

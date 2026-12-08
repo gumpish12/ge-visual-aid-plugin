@@ -21,7 +21,12 @@ public class MlmCheck
     // The last version whose behaviour this file was actually read against.
     // Raise it when a change here is checked against a new plugin version -
     // never as a chore to make a bump go green, because it does not go red.
-    private static final String VERSION_FLOOR = "2.97";
+    // 2.147: raised from 2.97, deliberately. 2.145 and 2.146 published the
+    // per-item margin in slot_N_copilot_profit, which the EOD Pushover and the
+    // tracker's GE panel both add up as a slot total - a wrong MONEY number on
+    // unattended machines. A revert below 2.147 reinstates that, so the floor
+    // is the one thing that can say so out loud.
+    private static final String VERSION_FLOOR = "2.147";
 
     // N.NN: digits, one dot, digits. Spelled out rather than done with a
     // regex because a backslash has to survive three layers of tooling to
@@ -2483,12 +2488,14 @@ public class MlmCheck
         // profit" Pushover adds up. Copilot's 2026-12-06 build removed
         // getProfitByItemName, so it published a row of zeros.
         //
-        // calculateSlotProfit(int) looks like the replacement and is not: its
-        // bytecode ends `calculateProfitPerItem(...) * getTotalQuantity()`, so
-        // it is a SLOT TOTAL. Using it would have multiplied the figure by the
-        // stack size - a confidently wrong money number, which is worse than
-        // the zeros. These assertions exist to stop a later session reaching
-        // for the obvious name.
+        // calculateSlotProfit(int)'s bytecode ends
+        // `calculateProfitPerItem(...) * getTotalQuantity()`, so it is a SLOT
+        // TOTAL - and 2.145 read that as a reason to AVOID it.
+        //
+        // 2.147: THAT WAS THE BUG. getProfitByItemName ended with the same
+        // multiply, so the field had always been a slot total; the bare
+        // per-item value was a hundred-fold understatement. See the reversed
+        // assertions below.
         {
             String pcSrc2 = new String(java.nio.file.Files.readAllBytes(
                     java.nio.file.Paths.get("src/main/java/com/ge/gevisualaid",
@@ -2497,13 +2504,40 @@ public class MlmCheck
             String code2 = pcSrc2.replaceAll("(?m)^\\s*//.*$", "")
                                  .replaceAll("(?s)/\\*.*?\\*/", "");
 
-            eq("2.145 the per-item method is the one invoked",
+            // ──────────────────────────────────────────────────────────────
+            // 2.147 REVERSES THE 2.145 ASSERTION ABOVE, AND THE REVERSAL IS
+            // THE LESSON.
+            //
+            // 2.145 banned calculateSlotProfit because multiplying by the
+            // stack size would "inflate" the figure. But the method it was
+            // replacing, getProfitByItemName, ended with that same multiply -
+            // so the field had ALWAYS been a slot total, and the bare per-item
+            // value was a hundred-fold understatement, not a fix. The guard
+            // was written against the wrong direction and held the door open
+            // for the real fault for two days, with the EOD Pushover adding up
+            // per-rune margins the whole time.
+            //
+            // Josh spotted it from the panel: "+4 GP" against 25,000 Wrath
+            // runes, and an account header that was the bare SUM of a per-rune
+            // margin and a per-synapse one.
+            //
+            // A GUARD IS ONLY AS GOOD AS THE DIRECTION IT WAS AIMED IN. The
+            // replacement asserts the SEMANTICS - the total comes from
+            // Copilot's own helper, the per-item value is published under its
+            // own name - rather than banning a string.
+            eq("2.147 the slot-TOTAL method is the one invoked for the headline field",
+                    countOccurrences(code2, "invoke(profitCalculator, \"calculateSlotProfit\""), 1);
+            eq("2.147 the per-item method is still invoked, for the _each field only",
                     countOccurrences(code2, "invoke(profitCalculator, \"calculateProfitPerItem\""), 1);
-            // THE TRAP. Asserted on the stripped source, because the comments
-            // above the method NAME calculateSlotProfit several times to explain
-            // why it is wrong - so a search of the raw file would always hit.
-            eq("2.145 the slot-TOTAL method is never invoked",
-                    countOccurrences(code2, "calculateSlotProfit"), 0);
+            // The total must be the one published as slot_N_copilot_profit.
+            // Assert the CALL SITE, not the method name: a correct helper that
+            // nothing reads is the same as no helper.
+            eq("2.147 slot_N_copilot_profit is fed by getCopilotProfit(s, i)",
+                    countOccurrences(code2, "long cp = getCopilotProfit(s, i);"), 1);
+            eq("2.147 and the per-item margin is published beside it, not instead of it",
+                    countOccurrences(code2, "long cpe = getCopilotProfitEach(s);"), 1);
+            eq("2.147 _each reaches the feed",
+                    countOccurrences(code2, "_copilot_profit_each="), 1);
             eq("2.145 and the deleted by-name method is gone from the code",
                     countOccurrences(code2, "getProfitByItemName"), 0);
 
@@ -2515,8 +2549,16 @@ public class MlmCheck
 
             // A buying slot must stay 0. calculateProfitPerItem would happily
             // answer with what you WOULD make selling at your buy price.
-            eq("2.145 a buying slot is never asked",
-                    countOccurrences(code2, "if (!\"sell\".equals(s.getOfferType())) return 0;"), 1);
+            //
+            // 2.147: TWO now, and both are load-bearing - getCopilotProfit and
+            // getCopilotProfitEach each carry it. calculateSlotProfit checks
+            // the offer status itself, but it returns a bare null for a buy
+            // slot AND for an untracked item, so dropping our guard would
+            // collapse two causes needing opposite repairs into one source
+            // string. The _each helper calls calculateProfitPerItem, which has
+            // no guard of its own at all.
+            eq("2.147 a buying slot is never asked, in BOTH helpers",
+                    countOccurrences(code2, "if (!\"sell\".equals(s.getOfferType())) return 0;"), 2);
 
             // And the zeros have to say which kind of zero they are.
             eq("2.145 the reason is published after the slot loop",
@@ -2548,7 +2590,7 @@ public class MlmCheck
             // ever used, so the very first sale of a session would be skipped
             // and nothing would look wrong.
             int iType = code2.indexOf("s.setOfferType(\"sell\")");
-            int iCall = code2.indexOf("s.setCopilotProfitGp(getCopilotProfit(s))");
+            int iCall = code2.indexOf("s.setCopilotProfitGp(getCopilotProfit(s, slotIndex))");
             eq("2.145 offerType is set BEFORE the profit is asked for",
                     iType >= 0 && iCall > iType, true);
             // ORDER ALONE WAS NOT ENOUGH, and the prove-red run showed it:
